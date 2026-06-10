@@ -1,0 +1,799 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>传奇捕马人 🐴</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body {
+    background: #1a0a00;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    font-family: 'PingFang SC','Microsoft YaHei','Helvetica Neue',sans-serif;
+    overflow: hidden;
+    touch-action: none;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  #wrap {
+    position: relative;
+    border: 3px solid #8B7355;
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: 0 0 40px rgba(255,180,30,.2), 0 8px 32px rgba(0,0,0,.5);
+  }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c"></canvas>
+</div>
+<script>
+// ═══════════════════════════════════════════════════════
+// 传奇捕马人 — 单文件网页版
+// ═══════════════════════════════════════════════════════
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+
+const W = 900, H = 560;
+canvas.width = W;
+canvas.height = H;
+
+// 响应缩放
+function resize() {
+  const scale = Math.min(window.innerWidth/W, window.innerHeight/H, 1);
+  canvas.style.width  = (W * scale) + 'px';
+  canvas.style.height = (H * scale) + 'px';
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ─── 类型定义 ─────────────────────────────────────
+const HT = [
+  { id:'top',    name:'上等马', color:'#FFD700', dark:'#DAA520', leg:'#B8860B', mane:'#FF6347', pts:5, speed:4.2, crown:true },
+  { id:'medium', name:'中等马', color:'#E8E8E8', dark:'#C0C0C0', leg:'#888',     mane:'#A9A9A9', pts:3, speed:2.7, crown:false },
+  { id:'low',    name:'下等马', color:'#A0522D', dark:'#8B4513', leg:'#5C3317', mane:'#4A2800', pts:1, speed:1.6, crown:false },
+];
+
+// ─── 游戏状态 ─────────────────────────────────────
+const S = {
+  state: 'idle',    // idle | playing | gameover
+  score: 0,
+  time: 60,
+  maxTime: 60,
+  caught: 0,
+  combo: 0,
+  comboTimer: 0,
+  maxCombo: 0,
+  frame: 0,
+  horses: [],
+  ropeY: 430,       // 绳头 Y
+  ropeState: 'idle', // idle | throwing | retracting
+  ropeX: W/2,
+  caughtHorse: null,
+  particles: [],
+  spawnCd: 0,
+  spawnInterval: 70,
+  msgText: '',
+  msgTimer: 0,
+  shakeTimer: 0,
+  bgOffset: 0,
+};
+
+// ─── 辅助 ─────────────────────────────────────────
+const rand  = (a,b) => a + Math.random()*(b-a);
+const randi = (a,b) => Math.floor(rand(a,b+1));
+const lerp  = (a,b,t) => a + (b-a)*t;
+
+// ─── 音效 (Web Audio 简易音效，不需要音频文件) ──────
+let audioCtx;
+function beep(freq, type, dur, vol=0.08, ramp=0) {
+  if (!audioCtx) audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+  const t = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t);
+  if (ramp) osc.frequency.linearRampToValueAtTime(freq+ramp, t+dur);
+  gain.gain.setValueAtTime(vol, t);
+  gain.gain.exponentialRampToValueAtTime(0.001, t+dur);
+  osc.connect(gain).connect(audioCtx.destination);
+  osc.start(t); osc.stop(t+dur);
+}
+function sfxThrow()  { beep(200,'square',0.15,0.06); beep(600,'square',0.08,0.04); }
+function sfxCatch()  { beep(800,'square',0.1,0.08,200); beep(1200,'triangle',0.15,0.06); }
+function sfxMiss()   { beep(150,'sawtooth',0.2,0.04); }
+function sfxCombo()  { beep(880,'triangle',0.08,0.07); setTimeout(()=>beep(1100,'triangle',0.08,0.07),80); }
+function sfxEnd()    { beep(300,'triangle',0.3,0.1,-100); setTimeout(()=>beep(200,'triangle',0.4,0.15),150); }
+
+// ─── 生成马匹 ─────────────────────────────────────
+function spawnHorse() {
+  const p = Math.random();
+  let type;
+  if (p < 0.18)       type = HT[0];
+  else if (p < 0.52)  type = HT[1];
+  else                type = HT[2];
+
+  S.horses.push({
+    type: type,
+    x: -120,
+    y: randi(80, 360),
+    speed: rand(type.speed-0.4, type.speed+0.4),
+    alive: true,
+    caught: false,
+    bobOff: Math.random() * Math.PI * 2,
+  });
+}
+
+// ─── 抛出绳索 ─────────────────────────────────────
+function throwRope() {
+  if (S.state !== 'playing') return;
+  if (S.ropeState !== 'idle') return;
+  S.ropeState = 'throwing';
+  S.ropeY = 430;
+  S.ropeX = S.ropeX; // 在当前位置抛出
+  S.caughtHorse = null;
+  sfxThrow();
+}
+
+// ─── 粒子 ─────────────────────────────────────────
+function spawnParticles(x, y, color, n) {
+  for (let i=0;i<n;i++) {
+    const angle = rand(0, Math.PI*2);
+    const speed = rand(1, 4);
+    S.particles.push({
+      x, y, vx: Math.cos(angle)*speed, vy: Math.sin(angle)*speed - rand(1,3),
+      life: 25 + randi(0,15), maxLife: 40,
+      color, size: rand(2,5),
+    });
+  }
+}
+
+// ─── 更新逻辑 ─────────────────────────────────────
+function update() {
+  if (S.state !== 'playing') return;
+  S.frame++;
+  const dt = 1/60;
+  S.bgOffset += 0.3;
+
+  // 计时
+  S.time -= dt;
+  if (S.time <= 0) {
+    S.time = 0;
+    S.state = 'gameover';
+    sfxEnd();
+  }
+
+  // 震动衰减
+  if (S.shakeTimer > 0) S.shakeTimer--;
+
+  // 消息衰减
+  if (S.msgTimer > 0) {
+    S.msgTimer--;
+    if (S.msgTimer === 0) S.msgText = '';
+  }
+
+  // 连击衰减
+  if (S.comboTimer > 0) {
+    S.comboTimer--;
+    if (S.comboTimer === 0) S.combo = 0;
+  }
+
+  // 生成马匹（随时间加速）
+  S.spawnCd--;
+  const elapsed = S.maxTime - S.time;
+  const interval = Math.max(28, S.spawnInterval - elapsed * 0.5);
+  if (S.spawnCd <= 0) {
+    spawnHorse();
+    S.spawnCd = interval;
+    // 后期偶尔双刷
+    if (elapsed > 25 && Math.random() < 0.25) {
+      setTimeout(() => { if (S.state==='playing') spawnHorse(); }, 250);
+    }
+  }
+
+  // 更新马匹
+  for (const h of S.horses) {
+    if (h.caught) continue;
+    h.x += h.speed;
+    h.bobOff += 0.06;
+    if (h.x > W + 150) h.alive = false;
+  }
+
+  // 绳索逻辑
+  if (S.ropeState === 'throwing') {
+    S.ropeY -= 14;
+    // 碰撞检测
+    const tip = { x: S.ropeX, y: S.ropeY, r: 16 };
+    for (const h of S.horses) {
+      if (!h.alive || h.caught) continue;
+      const hr = { x: h.x, y: h.y, w: 56, h: 32 };
+      if (tip.x > hr.x - hr.w/2 && tip.x < hr.x + hr.w/2 &&
+          tip.y > hr.y - hr.h/2 && tip.y < hr.y + hr.h/2) {
+        h.caught = true;
+        S.caughtHorse = h;
+        S.ropeState = 'retracting';
+        break;
+      }
+    }
+    // 到顶
+    if (S.ropeState === 'throwing' && S.ropeY <= 30) {
+      S.ropeState = 'retracting';
+      S.caughtHorse = null;
+      sfxMiss();
+    }
+  } else if (S.ropeState === 'retracting') {
+    S.ropeY += 10;
+    if (S.caughtHorse) {
+      S.caughtHorse.x = lerp(S.caughtHorse.x, S.ropeX, 0.3);
+      S.caughtHorse.y = S.ropeY + 20;
+    }
+    if (S.ropeY >= 430) {
+      S.ropeY = 430;
+      if (S.caughtHorse) {
+        // 结算
+        const pts = S.caughtHorse.type.pts;
+        S.combo++;
+        S.comboTimer = 90;
+        S.score += pts * Math.min(S.combo, 5);
+        S.caught++;
+        if (S.combo > S.maxCombo) S.maxCombo = S.combo;
+        S.msgText = S.combo >= 3 ? `🔥 ${S.combo}连击! +${pts*Math.min(S.combo,5)}` : `+${pts}`;
+        S.msgTimer = 50;
+        spawnParticles(S.caughtHorse.x, S.caughtHorse.y, S.caughtHorse.type.color, 15);
+        S.caughtHorse.alive = false;
+        S.caughtHorse = null;
+        S.shakeTimer = 8;
+        sfxCatch();
+        if (S.combo >= 3) sfxCombo();
+      }
+      S.ropeState = 'idle';
+    }
+  }
+
+  // 更新粒子
+  for (const p of S.particles) {
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vy += 0.08;
+    p.life--;
+  }
+  S.particles = S.particles.filter(p => p.life > 0);
+
+  // 清理死马
+  S.horses = S.horses.filter(h => h.alive || h === S.caughtHorse);
+}
+
+// ─── 绘制 ─────────────────────────────────────────
+function drawSky() {
+  const grad = ctx.createLinearGradient(0,0,0,440);
+  grad.addColorStop(0, '#87CEEB');
+  grad.addColorStop(0.5,'#B0E0F0');
+  grad.addColorStop(1, '#E0EED0');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0,0,W,440);
+
+  // 太阳
+  const sx = 680, sy = 70;
+  const sg = ctx.createRadialGradient(sx,sy,10,sx,sy,80);
+  sg.addColorStop(0,'rgba(255,255,200,0.9)');
+  sg.addColorStop(0.3,'rgba(255,240,180,0.4)');
+  sg.addColorStop(1,'rgba(255,200,100,0)');
+  ctx.fillStyle = sg;
+  ctx.fillRect(sx-100,sy-100,200,200);
+
+  // 云
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  const clouds = [
+    [120,40],[350,65],[600,30],[780,55],
+    [200,90],[500,85],[700,95]
+  ];
+  for (const [cx,cy] of clouds) {
+    const dx = (cx + S.bgOffset*0.5) % (W+200) - 100;
+    for (const [ox,oy] of [[0,0],[22,-8],[42,-2],[16,6]]) {
+      ctx.beginPath();
+      ctx.arc(dx+ox, cy+oy, 18, 0, Math.PI*2);
+      ctx.fill();
+    }
+  }
+}
+
+function drawHills() {
+  // 远山
+  ctx.fillStyle = '#A8C898';
+  ctx.beginPath();
+  ctx.moveTo(-50, 440);
+  for (let x=0; x<=W+50; x+=30) {
+    ctx.lineTo(x, 280 + Math.sin(x*0.004)*60 + Math.sin(x*0.011)*35);
+  }
+  ctx.lineTo(W+50, 440);
+  ctx.closePath(); ctx.fill();
+
+  // 近丘
+  ctx.fillStyle = '#8CB878';
+  ctx.beginPath();
+  ctx.moveTo(-50, 440);
+  for (let x=0; x<=W+50; x+=25) {
+    ctx.lineTo(x, 330 + Math.sin(x*0.006+1.5)*45 + Math.sin(x*0.013)*25);
+  }
+  ctx.lineTo(W+50, 440);
+  ctx.closePath(); ctx.fill();
+}
+
+function drawGround() {
+  // 草地
+  const g = ctx.createLinearGradient(0,430,0,H);
+  g.addColorStop(0,'#5A9E4A');
+  g.addColorStop(0.4,'#4A8E3A');
+  g.addColorStop(1,'#2E5A20');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,430,W,H-430);
+
+  // 草丛纹理
+  ctx.strokeStyle = 'rgba(255,255,255,0.04)';
+  ctx.lineWidth = 1;
+  for (let i=0;i<80;i++) {
+    const gx = (i*113 + 37) % W;
+    const gy = 440 + (i*73+41) % (H-450);
+    ctx.beginPath();
+    ctx.moveTo(gx,gy);
+    ctx.lineTo(gx+(i%5-2), gy-rand(4,12));
+    ctx.stroke();
+  }
+
+  // 栅栏
+  ctx.strokeStyle = '#7A6338';
+  ctx.lineWidth = 3;
+  for (let x=-10; x<W+10; x+=70) {
+    ctx.beginPath();
+    ctx.moveTo(x, 425);
+    ctx.lineTo(x, 442);
+    ctx.stroke();
+  }
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0,427); ctx.lineTo(W,427);
+  ctx.moveTo(0,435); ctx.lineTo(W,435);
+  ctx.stroke();
+
+  // 地面线
+  ctx.strokeStyle = '#3E6A28';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(0,430); ctx.lineTo(W,430);
+  ctx.stroke();
+}
+
+function drawHorse(h, isCaught) {
+  const {x, y, type} = h;
+  const {color, dark, leg, mane, pts, crown} = type;
+  const bob = isCaught ? 0 : Math.sin(h.bobOff)*3;
+
+  ctx.save();
+  ctx.translate(x, y + bob);
+
+  // 金色光环（上等马）
+  if (crown) {
+    ctx.beginPath();
+    ctx.ellipse(0,-4, 34, 20, 0, 0, Math.PI*2);
+    ctx.strokeStyle = 'rgba(255,215,0,0.35)';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([5,4]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // ── 身体 ──
+  ctx.beginPath();
+  ctx.ellipse(0,-4, 28, 15, 0, 0, Math.PI*2);
+  const bg = ctx.createLinearGradient(0,-20,0,12);
+  bg.addColorStop(0, color);
+  bg.addColorStop(1, dark);
+  ctx.fillStyle = bg;
+  ctx.fill();
+  ctx.strokeStyle = dark;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // ── 马鞍 ──
+  ctx.fillStyle = dark;
+  ctx.beginPath();
+  ctx.ellipse(2,-7, 15, 8, 0, 0, Math.PI*2);
+  ctx.fill();
+
+  // ── 头 ──
+  ctx.beginPath();
+  ctx.ellipse(28,-10, 12, 9, -0.3, 0, Math.PI*2);
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.strokeStyle = dark;
+  ctx.stroke();
+
+  // ── 耳朵 ──
+  ctx.beginPath();
+  ctx.moveTo(22,-17);
+  ctx.lineTo(19,-26);
+  ctx.lineTo(27,-19);
+  ctx.fillStyle = color;
+  ctx.fill();
+
+  // ── 眼睛 ──
+  ctx.beginPath();
+  ctx.arc(33,-12, 2.5, 0, Math.PI*2);
+  ctx.fillStyle = '#111';
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(33.6,-13, 0.9, 0, Math.PI*2);
+  ctx.fillStyle = '#fff';
+  ctx.fill();
+
+  // ── 鬃毛 ──
+  ctx.beginPath();
+  ctx.moveTo(20,-17);
+  ctx.quadraticCurveTo(14,-28,22,-30);
+  ctx.quadraticCurveTo(28,-25,26,-17);
+  ctx.fillStyle = mane;
+  ctx.fill();
+
+  // ── 腿 ──
+  const lp = h.caught ? 0 : S.frame*0.1 + h.x*0.05;
+  const legs = [
+    {x:-15, phase:0},
+    {x:-6,  phase:Math.PI},
+    {x:8,   phase:Math.PI*0.5},
+    {x:16,  phase:Math.PI*1.5},
+  ];
+  for (const l of legs) {
+    const off = Math.sin(lp + l.phase) * 6;
+    ctx.beginPath();
+    ctx.moveTo(l.x, 6);
+    ctx.lineTo(l.x-2, 14 + off + 8);
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = leg;
+    ctx.lineCap = 'round';
+    ctx.stroke();
+  }
+
+  // ── 尾巴 ──
+  ctx.beginPath();
+  ctx.moveTo(-27,-3);
+  ctx.quadraticCurveTo(-38,-12,-32,-18);
+  ctx.quadraticCurveTo(-30,-8,-27,-3);
+  ctx.fillStyle = mane;
+  ctx.fill();
+
+  // ── 皇冠 ──
+  if (crown) {
+    ctx.font = '14px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('👑', 0, -30);
+  }
+
+  ctx.restore();
+
+  // ── 头顶标签 ──
+  ctx.save();
+  ctx.font = 'bold 11px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = crown ? '#8B4500' : type.id==='medium' ? '#555' : '#3E1F00';
+  ctx.shadowColor = 'rgba(255,255,255,0.5)';
+  ctx.shadowBlur = 3;
+  ctx.fillText(`${type.name} +${pts}`, x, y + bob - 22);
+  ctx.shadowBlur = 0;
+  ctx.restore();
+}
+
+function drawRope() {
+  const bx = S.ropeX, by = 430;
+
+  if (S.ropeState === 'idle') {
+    // 待机绳索（微微晃动）
+    const sway = Math.sin(S.frame*0.03)*4;
+    const tipY = by - 35;
+    ctx.beginPath();
+    ctx.moveTo(bx, by);
+    ctx.quadraticCurveTo(bx+sway, by-18, bx+sway, tipY);
+    ctx.strokeStyle = '#8B6914';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.stroke();
+    // 套圈
+    ctx.beginPath();
+    ctx.arc(bx+sway, tipY, 11, 0, Math.PI*2);
+    ctx.strokeStyle = '#C4A45A';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(196,164,90,0.1)';
+    ctx.fill();
+  } else {
+    // 出绳中/回收中
+    const tipY = S.ropeY;
+    const t = (tipY - 30) / (430 - 30); // 0=顶 1=底
+    const sway = Math.sin(t*6 + S.frame*0.08) * (1-t) * 5;
+    ctx.beginPath();
+    ctx.moveTo(bx, by);
+    ctx.quadraticCurveTo(bx+sway, (by+tipY)/2, bx, tipY);
+    ctx.strokeStyle = '#8B6914';
+    ctx.lineWidth = 3.5;
+    ctx.lineCap = 'round';
+    ctx.stroke();
+    // 套圈
+    const sz = 13 + Math.sin(S.frame*0.4)*3;
+    ctx.beginPath();
+    ctx.arc(bx, tipY, sz, 0, Math.PI*2);
+    ctx.strokeStyle = '#C4A45A';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(196,164,90,0.15)';
+    ctx.fill();
+  }
+
+  // 绞盘底座
+  ctx.beginPath();
+  ctx.arc(bx, by, 11, 0, Math.PI*2);
+  ctx.fillStyle = '#5C3A1A';
+  ctx.fill();
+  ctx.strokeStyle = '#3E1F00';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // 捕马人
+  const px = bx, py = by + 10;
+  // 帽子
+  ctx.fillStyle = '#5C3A1A';
+  ctx.fillRect(px-14, py+5, 28, 8);
+  ctx.fillRect(px-7, py-2, 14, 10);
+  // 头
+  ctx.fillStyle = '#F5DEB3';
+  ctx.beginPath();
+  ctx.arc(px, py+8, 9, 0, Math.PI*2);
+  ctx.fill();
+  // 身体
+  ctx.fillStyle = '#4A7AB5';
+  ctx.fillRect(px-8, py+14, 16, 18);
+}
+
+function drawHUD() {
+  // 顶栏
+  const bar = ctx.createLinearGradient(0,0,0,48);
+  bar.addColorStop(0,'rgba(0,0,0,0.7)');
+  bar.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle = bar;
+  ctx.fillRect(0,0,W,48);
+
+  ctx.font = 'bold 28px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign = 'left';
+
+  // 分数
+  ctx.fillStyle = '#FFD700';
+  ctx.fillText(`🏆 ${S.score} 分`, 16, 34);
+
+  // 时间
+  const secs = Math.ceil(S.time);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = secs <= 10 ? '#FF3333' : '#FFFFFF';
+  ctx.fillText(`⏱ ${secs}s`, W/2, 34);
+
+  // 捕获数
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#FFF';
+  ctx.fillText(`🐴 ${S.caught} 匹`, W-16, 34);
+
+  // 图例
+  ctx.font = '12px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign = 'right';
+  for (let i=0;i<HT.length;i++) {
+    const ht = HT[i];
+    const lx = W - 16;
+    const ly = 56 + i*20;
+    ctx.fillStyle = ht.color;
+    ctx.fillRect(lx-110, ly-7, 16, 10);
+    ctx.fillStyle = '#DDD';
+    ctx.fillText(`${ht.name} ${ht.pts}分`, lx-90, ly+2);
+  }
+
+  // 消息弹出
+  if (S.msgTimer > 0 && S.msgText) {
+    const alpha = Math.min(1, S.msgTimer / 25);
+    const scale  = 1 + (50 - S.msgTimer) * 0.002;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.font = `bold ${Math.floor(36*scale)}px "PingFang SC","Microsoft YaHei",sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = S.combo >= 3 ? '#FF6B00' : '#FFD700';
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 3;
+    const tx = W/2, ty = 300 - (50-S.msgTimer)*2;
+    ctx.strokeText(S.msgText, tx, ty);
+    ctx.fillText(S.msgText, tx, ty);
+    ctx.restore();
+  }
+
+  // 开始提示
+  if (S.state === 'idle') {
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.fillRect(0,0,W,H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#FFD700';
+    ctx.font = 'bold 50px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText('🏜️ 传奇捕马人', W/2, 190);
+    ctx.fillStyle = '#F0E0C0';
+    ctx.font = '24px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText('按 Enter 开始游戏', W/2, 250);
+    ctx.fillStyle = '#C0B090';
+    ctx.font = '16px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText('← → 移动  |  空格键 抛绳  |  手机触屏可用', W/2, 290);
+  }
+
+  // 结束画面
+  if (S.state === 'gameover') {
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(0,0,W,H);
+    ctx.textAlign = 'center';
+
+    ctx.fillStyle = '#FFD700';
+    ctx.font = 'bold 46px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText('⏱️ 时间到！', W/2, 170);
+
+    ctx.fillStyle = '#FFD700';
+    ctx.font = 'bold 68px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText(`${S.score} 分`, W/2, 260);
+
+    ctx.fillStyle = '#F0E0C0';
+    ctx.font = '20px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText(`捕获 ${S.caught} 匹  |  最高连击 ${S.maxCombo}`, W/2, 310);
+
+    // 评级
+    let rank;
+    if (S.score >= 80)      rank = '🏆 传奇捕马大师！';
+    else if (S.score >= 50) rank = '🌟 捕马高手！';
+    else if (S.score >= 30) rank = '👏 身手不错！';
+    else if (S.score >= 15) rank = '💪 初显身手！';
+    else                    rank = '🐴 新手上路';
+    ctx.fillStyle = '#FFD700';
+    ctx.font = 'bold 28px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText(rank, W/2, 360);
+
+    ctx.fillStyle = '#C0B090';
+    ctx.font = '20px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText('按 Enter 再来一局', W/2, 420);
+  }
+}
+
+function drawParticles() {
+  for (const p of S.particles) {
+    const alpha = p.life / p.maxLife;
+    ctx.fillStyle = p.color.replace(')', `,${alpha})`).replace('rgb','rgba');
+    if (p.color.startsWith('#')) {
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = p.color;
+    }
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size*alpha, 0, Math.PI*2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ─── 主循环 ─────────────────────────────────────
+function loop() {
+  update();
+  ctx.clearRect(0,0,W,H);
+
+  // 震屏
+  ctx.save();
+  if (S.shakeTimer > 0) {
+    const sx = (Math.random()-0.5) * S.shakeTimer * 1.2;
+    const sy = (Math.random()-0.5) * S.shakeTimer * 1.2;
+    ctx.translate(sx, sy);
+  }
+
+  drawSky();
+  drawHills();
+  drawGround();
+
+  // 虚线路标
+  ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([6,12]);
+  for (const ly of [120, 200, 280, 360]) {
+    ctx.beginPath();
+    ctx.moveTo(0, ly+16);
+    ctx.lineTo(W, ly+16);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+
+  // 马匹（未被抓的）
+  for (const h of S.horses) {
+    if (!h.caught && h.alive) drawHorse(h, false);
+  }
+  // 被抓住正在拖回的马
+  if (S.caughtHorse && S.caughtHorse.caught) {
+    drawHorse(S.caughtHorse, true);
+  }
+
+  drawRope();
+  drawParticles();
+  drawHUD();
+
+  ctx.restore();
+  requestAnimationFrame(loop);
+}
+
+// ─── 输入处理 ─────────────────────────────────────
+const keys = {};
+document.addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    if (S.state === 'idle' || S.state === 'gameover') startGame();
+    return;
+  }
+  if (e.key === ' ') {
+    e.preventDefault();
+    throwRope();
+  }
+  keys[e.key] = true;
+});
+document.addEventListener('keyup', e => { keys[e.key] = false; });
+
+// 持续移动
+setInterval(() => {
+  if (S.state !== 'playing') return;
+  if (S.ropeState !== 'idle') return; // 出绳中不能移
+  const spd = 6;
+  if (keys['ArrowLeft']  || keys['a']) S.ropeX = Math.max(40, S.ropeX - spd);
+  if (keys['ArrowRight'] || keys['d']) S.ropeX = Math.min(W-40, S.ropeX + spd);
+}, 16);
+
+// ── 触屏支持 ─────────────────────────────────────
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  if (S.state === 'idle' || S.state === 'gameover') {
+    startGame();
+    return;
+  }
+  throwRope();
+});
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault();
+  if (S.state !== 'playing') return;
+  if (S.ropeState !== 'idle') return;
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = W / rect.width;
+  const tx = (e.touches[0].clientX - rect.left) * scaleX;
+  S.ropeX = Math.max(40, Math.min(W-40, tx));
+});
+
+// ─── 开始游戏 ─────────────────────────────────────
+function startGame() {
+  S.state    = 'playing';
+  S.score    = 0;
+  S.caught   = 0;
+  S.time     = 60;
+  S.maxTime  = 60;
+  S.combo    = 0;
+  S.maxCombo = 0;
+  S.frame    = 0;
+  S.horses   = [];
+  S.particles= [];
+  S.ropeY    = 430;
+  S.ropeState= 'idle';
+  S.ropeX    = W/2;
+  S.caughtHorse = null;
+  S.spawnCd  = 0;
+  S.msgText  = '';
+  S.msgTimer = 0;
+  S.shakeTimer=0;
+  setTimeout(()=>{if(S.state==='playing'){spawnHorse();spawnHorse();}}, 600);
+}
+
+// ─── 启动 ─────────────────────────────────────────
+loop();
+</script>
+</body>
+</html>
